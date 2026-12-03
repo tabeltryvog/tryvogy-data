@@ -1,7 +1,7 @@
 name: Оновлення даних про тривоги
 on:
   schedule:
-    - cron: "7 * * * *"   # щогодини
+    - cron: "17,47 * * * *"   # двічі на годину: GitHub пропускає частину запусків за розкладом; надійний запуск — з Apps Script (ghKick_)
   workflow_dispatch: {}
 permissions:
   contents: write
