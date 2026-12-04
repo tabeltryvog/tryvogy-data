@@ -6,11 +6,13 @@
 2. Відкритий API історії тривог «Київ Цифрового» (airAlertHistory на Порталі даних Києва): час початку й
    відбою та причина (а з нею й рівень). Ним доповнюємо дні після останнього оновлення набору КМДА.
    Якщо API не відповідає — запасний варіант, сторінка журналу kyiv.digital (час без рівня).
-3. Офіційний Telegram-канал КМВА (t.me/VA_Kyiv): повідомлення «Червоний/Жовтий рівень небезпеки».
-   З нього беремо рівень для тривог з журналу «Київ Цифровий» — щоб рівні були щодня, а не лише після
-   понеділкового оновлення КМДА. Правило — як у наборі КМДА: якщо рівень під час тривоги змінювався,
-   тривозі присвоюється останній оголошений рівень (перевірено на жовтні 2026: збіг 166 з 168).
-Запускається GitHub Actions щогодини. Нічого вручну робити не треба.
+3. Офіційний Telegram-канал КМВА (t.me/VA_Kyiv): повідомлення «Червоний/Жовтий рівень небезпеки» з часом.
+   Їх зберігаємо в data/kmva.json (щоразу дочитуємо лише нові). За ними кожну тривогу ділимо на відрізки за
+   рівнем, що діяв: червоний — від повідомлення про червоний рівень до повідомлення про жовтий або відбою,
+   решта — жовтий; жовтий після червоного позначаємо окремо ("pr"). Набір КМДА записує на всю тривогу один
+   рівень (здебільшого останній), тому без цього червоні хвилини губляться. Якщо червоний рівень відомий
+   (набір КМДА, API), але канал його часу не повідомив, червоною вважаємо всю тривогу.
+Запускається GitHub Actions двічі на годину. Нічого вручну робити не треба.
 """
 import datetime as dt, json, os, re, sys, urllib.request
 
@@ -36,6 +38,7 @@ KD_TEXT = {
     "html": "Журнал повітряних тривог міського сервісу «Київ Цифровий» (kyiv.digital)",
 }
 KMVA_URL = "https://t.me/s/VA_Kyiv"
+KMVA_CACHE = os.path.join(os.path.dirname(__file__), "..", "data", "kmva.json")
 SINCE = "2026-09-01"
 OUT = os.path.join(os.path.dirname(__file__), "..", "data", "alerts.json")
 UA = {"User-Agent": "Mozilla/5.0 (tabel-tryvog data updater)"}
@@ -115,7 +118,7 @@ def kd_history():
     """API історії «Київ Цифрового». Повертає список (start, end, рівень).
     Рівень — лише коли причина одна (drone → жовтий; missile, massive-drone, ballistic → червоний):
     так він збігся з набором КМДА у 493 з 494 тривог за вересень–листопад 2026. Якщо причин кілька,
-    рівень лишається порожнім, і його бере канал КМВА (там — останній оголошений рівень)."""
+    рівень лишається порожнім: рівень і час його зміни дає канал КМВА (segment)."""
     import xml.etree.ElementTree as ET
     last_err = None
     for u in HIST_URLS:
@@ -181,62 +184,130 @@ def kyiv_digital():
     return [a for a in out if a[0] >= SINCE]
 
 
-def kmva_levels(since):
-    """Повідомлення каналу КМВА з моменту since: список (local 'YYYY-MM-DDTHH:MM', 'r'|'y'|'end')."""
+def kmva_kind(txt):
+    """Тип повідомлення каналу КМВА: 'r' / 'y' — оголошено рівень, 'end' — відбій, None — інше."""
+    t = txt.lower()
+    if "відбій" in t and "тривог" in t:
+        return "end"
+    if "рівень небезпеки" in t:
+        if "червоний рівень" in t:
+            return "r"
+        if "жовтий рівень" in t:
+            return "y"
+    return None
+
+
+def kmva_page(before=None):
+    """Одна сторінка каналу: [(номер, 'YYYY-MM-DDTHH:MM:SS' за Києвом, тип або None), ...]."""
     from zoneinfo import ZoneInfo
     tz = ZoneInfo("Europe/Kyiv")
-    out, before = [], None
-    for _ in range(60):
-        html_ = get(KMVA_URL + ("?before=%d" % before if before else ""), timeout=30).decode("utf-8", "replace")
-        ids, oldest = [], None
-        for blk in html_.split('class="tgme_widget_message_wrap')[1:]:
-            m = re.search(r'data-post="[^/"]+/(\d+)"', blk)
-            t = re.search(r'<time datetime="([^"]+)"', blk)
-            x = re.search(r'tgme_widget_message_text[^>]*>(.*?)</div>', blk, re.S)
-            if not (m and t):
-                continue
-            ids.append(int(m.group(1)))
-            loc = dt.datetime.fromisoformat(t.group(1)).astimezone(tz).strftime("%Y-%m-%dT%H:%M")
-            oldest = loc if oldest is None or loc < oldest else oldest
-            if not x:
-                continue
-            txt = re.sub(r"<[^>]+>", " ", x.group(1)).lower()
-            if "відбій" in txt and "тривог" in txt:
-                out.append((loc, "end"))
-                continue
-            if "рівень небезпеки" not in txt:
-                continue
-            if "червоний рівень" in txt:
-                out.append((loc, "r"))
-            elif "жовтий рівень" in txt:
-                out.append((loc, "y"))
-        if not ids or (oldest and oldest < since):
+    html_ = get(KMVA_URL + ("?before=%d" % before if before else ""), timeout=30).decode("utf-8", "replace")
+    out = []
+    for blk in html_.split('class="tgme_widget_message_wrap')[1:]:
+        m = re.search(r'data-post="[^/"]+/(\d+)"', blk)
+        t = re.search(r'<time datetime="([^"]+)"', blk)
+        if not (m and t):
+            continue
+        x = re.search(r'tgme_widget_message_text[^>]*>(.*?)</div>', blk, re.S)
+        txt = re.sub(r"<[^>]+>", " ", x.group(1)) if x else ""
+        loc = dt.datetime.fromisoformat(t.group(1)).astimezone(tz).strftime("%Y-%m-%dT%H:%M:%S")
+        out.append((int(m.group(1)), loc, kmva_kind(txt)))
+    return out
+
+
+def kmva_load():
+    if os.path.exists(KMVA_CACHE):
+        return json.load(open(KMVA_CACHE, encoding="utf-8"))
+    return {"source": "https://t.me/s/VA_Kyiv", "events": []}
+
+
+def kmva_update(cache, max_pages=150):
+    """Дочитує канал від найновіших повідомлень до вже збережених. Повертає кількість нових подій."""
+    known = {e[0] for e in cache["events"]}
+    last = max(known) if known else 0
+    before, new = None, {}
+    for _ in range(max_pages):
+        page = kmva_page(before)
+        if not page:
+            break
+        for i, t, k in page:
+            if k and i not in known:
+                new[i] = (t, k)
+        ids = [i for i, _, _ in page]
+        if min(ids) <= last or min(t for _, t, _ in page) < SINCE:
             break
         before = min(ids)
-    return sorted(set(out))
+    if new:
+        cache["events"] = sorted(cache["events"] + [[i, t, k] for i, (t, k) in new.items()])
+    return len(new)
 
 
-def add_levels(alerts, levels):
-    """Тривогам без рівня присвоює останній рівень, оголошений КМВА від початку тривоги (−3 хв) до відбою КМВА."""
-    n = 0
+def segment(alerts, events, now_s):
+    """Ділить тривоги на відрізки за рівнем, що діяв (час зміни — з каналу КМВА).
+    alerts — [start, end, lv, src]; events — [(t, 'r'|'y'|'end'), ...] за часом.
+    Тривога без зміни рівня лишається як є: [start, end, lv, src]. Поділена — відрізки
+    [start, end, lv, src, flag, orig, a0]: flag 'pr' — жовтий після червоного, orig — один рівень на всю
+    тривогу за попереднім правилом (для уточнення вже надісланих довідок), a0 — початок тривоги.
+    Якщо канал між червоним і жовтим рівнем оголосив відбій (а в наборі КМДА тривога одна), жовтий
+    вважається новою тривогою, а не «жовтим після червоного»."""
+    lev = [(t[:16], k) for t, k in events if k in ("r", "y", "end")]
+    out = []
     for a in alerts:
-        if a[2]:
+        s, e, lv, src = a[0], a[1], a[2], a[3]
+        lo = (dt.datetime.strptime(s, "%Y-%m-%dT%H:%M") - dt.timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M")
+        hi = e or now_s
+        seq, ends = [], []
+        for t, k in lev:
+            if lo <= t < hi:
+                t = max(t, s)
+                if k == "end":
+                    if t > s:
+                        ends.append(t)
+                elif not seq or seq[-1][1] != k:
+                    seq.append((t, k))
+        if not seq:
+            out.append([s, e, lv, src])
             continue
-        lo = (dt.datetime.strptime(a[0], "%Y-%m-%dT%H:%M") - dt.timedelta(minutes=3)).strftime("%Y-%m-%dT%H:%M")
-        hi = a[1] or "9999"
-        seq = []
-        for t, lv in levels:
-            if t < lo or t >= hi:
-                continue
-            if lv == "end":
-                if t > a[0]:   # відбій КМВА після початку цієї тривоги — далі вже наступна тривога
-                    break
-                continue
-            seq.append(lv)
-        if seq:
-            a[2] = seq[-1]
-            n += 1
-    return n
+        kinds = [k for _, k in seq]
+        orig = lv or kinds[-1]                      # попереднє правило: рівень набору КМДА або останній оголошений
+        if lv == "r" and "r" not in kinds:          # червоний відомий, але час його оголошення — ні
+            segs = [[s, e, "r"]]
+        else:
+            pts = [(s, kinds[0])] + seq[1:]
+            segs = []
+            for i, (t, k) in enumerate(pts):
+                en = pts[i + 1][0] if i + 1 < len(pts) else e
+                if en is not None and en <= t:
+                    continue
+                if segs and segs[-1][2] == k:
+                    segs[-1][1] = en
+                else:
+                    segs.append([t, en, k])
+        if len(segs) == 1 and segs[0][2] == orig:
+            out.append([s, e, orig, src])
+            continue
+        prev = None
+        for t, en, k in segs:
+            pr = k == "y" and prev is not None and prev[2] == "r" and not any(prev[0] < x <= t for x in ends)
+            out.append([t, en, k, src, "pr" if pr else "", orig, s])
+            prev = (t, en, k)
+    return out
+
+
+def unsegment(alerts):
+    """Зворотне до segment: відновлює тривоги [start, end, lv, src] з відрізків."""
+    out, groups = [], {}
+    for a in alerts:
+        if len(a) >= 7:
+            g = groups.get(a[6])
+            if g is None:
+                g = groups[a[6]] = [a[6], a[1], a[5], a[3]]
+                out.append(g)
+            else:
+                g[1] = a[1]
+        else:
+            out.append(list(a[:4]))
+    return out
 
 
 def kmva_intervals(events):
@@ -285,23 +356,24 @@ def main():
     if os.path.exists(OUT):
         old = json.load(open(OUT, encoding="utf-8"))
     if not off:  # набір КМДА тимчасово недоступний — беремо офіційну частину з попереднього файлу
-        off = [a[:3] for a in old.get("alerts", []) if a[3:4] == ["kmda"]]
+        off = [a[:3] for a in unsegment(old.get("alerts", [])) if a[3] == "kmda"]
     official_until = max((a[1] or a[0]) for a in off) if off else SINCE
     now = now_kyiv().replace(tzinfo=None)
 
-    # Канал КМВА: рівні для свіжих тривог і повний резерв часу, якщо «Київ Цифровий» мовчить
-    events = []
+    # Канал КМВА: рівень і час його зміни для всіх тривог; повний резерв часу, якщо «Київ Цифровий» мовчить
+    cache = kmva_load()
+    n0 = len(cache["events"])
     try:
-        since = (dt.datetime.strptime(official_until[:10], "%Y-%m-%d") - dt.timedelta(days=1)).strftime("%Y-%m-%d")
-        events = kmva_levels(since)
+        print("КМВА: нових подій", kmva_update(cache))
     except Exception as e:
         src_ok["kmva"] = False
-        notes.append("КМВА t.me: " + str(e))
+        notes.append("КМВА t.me: " + str(e)[:150])
+    all_events = [(t, k) for _, t, k in cache["events"]]
+    since = (dt.datetime.strptime(official_until[:10], "%Y-%m-%d") - dt.timedelta(days=1)).strftime("%Y-%m-%d")
+    events = [(t[:16], k) for t, k in all_events if t >= since]
 
     merged = [a + ["kmda"] for a in off]
     fresh = [a for a in kd if a[0] > official_until]  # «Київ Цифровий» — лише після останнього запису КМДА
-    if fresh and events:
-        print("КМВА: рівень додано", add_levels(fresh, events), "з", len(fresh), "тривог")
     for a in fresh:
         merged.append(a + ["kd"])
 
@@ -318,6 +390,10 @@ def main():
             for a in extra:
                 merged.append(a + ["kmva"])
     merged.sort(key=lambda a: a[0])
+    merged = segment(merged, all_events, now.strftime("%Y-%m-%dT%H:%M"))
+    if len(cache["events"]) != n0:
+        with open(KMVA_CACHE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False, separators=(",", ":"))
 
     # Перевірка стану джерел
     if not src_ok["kmda"]:
@@ -347,7 +423,7 @@ def main():
         "sources": {
             "kmda": SRC_TEXT[portal],
             "kd": KD_TEXT[kd_src],
-            "kmva": "Офіційний Telegram-канал Київської міської військової адміністрації (t.me/VA_Kyiv) — рівень загрози",
+            "kmva": "Офіційний Telegram-канал Київської міської військової адміністрації (t.me/VA_Kyiv) — рівень загрози і час його зміни",
         },
         "notes": notes,
         "alerts": merged,
