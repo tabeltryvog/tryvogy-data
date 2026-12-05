@@ -34,7 +34,7 @@ HIST_URLS = ["https://kyiv.digital/open-api/air-alert/history",
              "cbf3758e-031c-42b0-a477-e731cd79b261/data/download"]
 RED_CAUSES = {"missile", "massive-drone", "ballistic"}
 KD_TEXT = {
-    "api": "Відкритий API історії повітряних тривог міського сервісу «Київ Цифровий» (ресурс airAlertHistory, Портал даних Києва)",
+    "api": "КМДА, той самий набір даних, ресурс airAlertHistory — API історії повітряних тривог міського сервісу «Київ Цифровий» (Портал даних Києва)",
     "html": "Журнал повітряних тривог міського сервісу «Київ Цифровий» (kyiv.digital)",
 }
 KMVA_URL = "https://t.me/s/VA_Kyiv"
