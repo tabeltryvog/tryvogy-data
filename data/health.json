@@ -1,5 +1,5 @@
 {
- "day": "2026-12-25",
+ "day": "2026-12-26",
  "ok": true,
  "warnings": [],
  "sources_ok": {
@@ -8,5 +8,5 @@
   "kmva": true
  },
  "official_until": "2026-12-20T12:42",
- "last_alert": "2026-12-23T17:49"
+ "last_alert": "2026-12-26T00:03"
 }
